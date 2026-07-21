@@ -1,36 +1,106 @@
-// config/mongo.js
-import { MongoClient } from 'mongodb';
+import { MongoClient } from 'mongodb'
 
-let client;
-let db;
-
-function inferDbNameFromUri(uri) {
+async function createIndex (collection, keys, options, logger) {
   try {
-    const after = uri.split('.net/')[1] || '';
-    const path = after.split('?')[0] || '';
-    return path || null;
-  } catch { return null; }
-}
-
-export async function connectMongo() {
-  const uri = process.env.MONGODB_URI;
-  if (!uri) throw new Error('MONGODB_URI is required');
-
-  if (!client) {
-    client = new MongoClient(uri, { useUnifiedTopology: true });
-    console.log('[Mongo] connecting to:', uri.replace(/\/\/.*@/,'//***@'));
-    await client.connect();
-    const fromUri = inferDbNameFromUri(uri);
-    const dbName = process.env.MONGODB_DB || fromUri || 'line_dinner';
-    db = client.db(dbName);
-    console.log('[Mongo] dbName option =', fromUri ? '(from URI)' : dbName);
-    await db.collection('users').createIndex({ lineUserId: 1 }, { unique: true });
-    await db.collection('restaurants').createIndex({ place_id: 1 }, { unique: true, sparse: true });
+    await collection.createIndex(keys, options)
+  } catch (error) {
+    if ([85, 86].includes(error?.code)) {
+      logger.warn?.('[Mongo] Existing index has different options', {
+        collection: collection.collectionName,
+        index: options.name
+      })
+      return
+    }
+    throw error
   }
-  return db;
 }
 
-export function getDb() {
-  if (!db) throw new Error('DB not initialized. Call connectMongo() first.');
-  return db;
+async function ensureIndexes (db, logger) {
+  await Promise.all([
+    createIndex(
+      db.collection('users'),
+      { lineUserId: 1 },
+      {
+        name: 'users_line_user_id_unique',
+        unique: true,
+        partialFilterExpression: { lineUserId: { $type: 'string' } }
+      },
+      logger
+    ),
+    createIndex(
+      db.collection('restaurants'),
+      { contextKey: 1, placeId: 1 },
+      {
+        name: 'restaurants_context_place_unique',
+        unique: true,
+        partialFilterExpression: {
+          contextKey: { $type: 'string' },
+          placeId: { $type: 'string' }
+        }
+      },
+      logger
+    ),
+    createIndex(
+      db.collection('restaurants'),
+      { contextKey: 1, normalizedName: 1 },
+      {
+        name: 'restaurants_context_name_unique',
+        unique: true,
+        partialFilterExpression: {
+          contextKey: { $type: 'string' },
+          normalizedName: { $type: 'string' }
+        }
+      },
+      logger
+    ),
+    createIndex(
+      db.collection('restaurants'),
+      { contextKey: 1, updatedAt: -1 },
+      { name: 'restaurants_context_updated' },
+      logger
+    ),
+    createIndex(
+      db.collection('postback_state'),
+      { sid: 1 },
+      { name: 'postback_state_sid_unique', unique: true },
+      logger
+    ),
+    createIndex(
+      db.collection('postback_state'),
+      { expireAt: 1 },
+      { name: 'postback_state_ttl', expireAfterSeconds: 0 },
+      logger
+    ),
+    createIndex(
+      db.collection('place_cache'),
+      { cacheKey: 1 },
+      { name: 'place_cache_key_unique', unique: true },
+      logger
+    ),
+    createIndex(
+      db.collection('place_cache'),
+      { expireAt: 1 },
+      { name: 'place_cache_ttl', expireAfterSeconds: 0 },
+      logger
+    )
+  ])
+}
+
+export async function connectMongo ({ uri, dbName }, { logger = console } = {}) {
+  const client = new MongoClient(uri, {
+    maxPoolSize: 10,
+    serverSelectionTimeoutMS: 10000
+  })
+
+  await client.connect()
+  const db = client.db(dbName)
+  await db.command({ ping: 1 })
+  await ensureIndexes(db, logger)
+  logger.info?.('[Mongo] Connected', { dbName })
+
+  return {
+    client,
+    db,
+    close: () => client.close()
+  }
 }

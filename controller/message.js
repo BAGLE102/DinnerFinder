@@ -1,57 +1,121 @@
-// controller/message.js
-import exploreRestaurant from '../service/exploreRestaurant.js';
-import randomRestaurant from '../service/randomRestaurant.js';
-import { updateUserLocation, getMyRestaurants } from '../service/user.js';
-import { toCarouselMessage } from '../util/flex.js';
+import { getActorUserId, getContext } from '../util/contextKey.js'
+import { parseCommand } from './command.js'
+import { reply } from './reply.js'
+import { helpMessage, textMessage } from '../presenter/text.js'
+import { restaurantMessage } from '../presenter/flex.js'
 
-export default async function onMessage(event, client) {
-  const replyToken = event.replyToken;
-  const userId = event.source?.userId;
+export function createMessageController ({
+  lineClient,
+  locationService,
+  exploreService,
+  restaurantListService,
+  randomService,
+  selectionService
+}) {
+  return async function messageController (event) {
+    const replyToken = event.replyToken
+    const actorUserId = getActorUserId(event.source)
+    const { contextKey, contextType } = getContext(event.source)
+    const message = event.message
 
-  if (event.message?.type === 'location') {
-    const { latitude, longitude } = event.message;
-    await updateUserLocation(userId, latitude, longitude);
-    return client.replyMessage(replyToken, { type: 'text', text: '位置更新成功！接著可以用「探索 1500」看看附近餐廳～' });
+    if (message?.type === 'location') {
+      const result = await locationService.update({
+        actorUserId,
+        latitude: message.latitude,
+        longitude: message.longitude,
+        address: message.address || ''
+      })
+      return reply(
+        lineClient,
+        replyToken,
+        textMessage(result.ok
+          ? '位置更新成功！現在可以使用「探索 1500」尋找附近餐廳。'
+          : result.text)
+      )
+    }
+
+    if (message?.type !== 'text') return null
+
+    const command = parseCommand(message.text)
+
+    if (command.name === 'explore') {
+      const result = await exploreService.explore({
+        actorUserId,
+        contextKey,
+        radius: command.radius
+      })
+      const response = result.ok
+        ? restaurantMessage({
+          title: `附近餐廳（${result.radius} 公尺）`,
+          places: result.places,
+          moreStateId: result.moreStateId
+        })
+        : textMessage(result.text)
+      return reply(lineClient, replyToken, response)
+    }
+
+    if (command.name === 'random') {
+      const result = await randomService.chooseRandom({
+        actorUserId,
+        contextKey,
+        radius: command.radius
+      })
+      const response = result.ok
+        ? restaurantMessage({
+          title: `今天就吃：${result.place.name}`,
+          places: [result.place],
+          single: true
+        })
+        : textMessage(result.text)
+      return reply(lineClient, replyToken, response)
+    }
+
+    if (command.name === 'list') {
+      const result = await restaurantListService.list({ actorUserId, contextKey, limit: 10 })
+      const response = result.places.length
+        ? restaurantMessage({ title: `我的餐廳（${result.places.length}）`, places: result.places })
+        : textMessage('清單目前是空的，可以先探索或手動新增餐廳。')
+      return reply(lineClient, replyToken, response)
+    }
+
+    if (command.name === 'add') {
+      const result = await restaurantListService.addManual({
+        actorUserId,
+        contextKey,
+        contextType,
+        name: command.argument
+      })
+      return reply(lineClient, replyToken, textMessage(result.text))
+    }
+
+    if (command.name === 'remove') {
+      const result = await restaurantListService.removeByName({
+        contextKey,
+        name: command.argument
+      })
+      return reply(lineClient, replyToken, textMessage(result.text))
+    }
+
+    if (command.name === 'choose') {
+      const result = await selectionService.chooseByName({
+        contextKey,
+        name: command.argument
+      })
+      return reply(lineClient, replyToken, textMessage(result.text))
+    }
+
+    if (command.name === 'request_location') {
+      return reply(lineClient, replyToken, textMessage('請點選下方「傳送位置」，或從 LINE 的「＋」分享位置資訊。'))
+    }
+
+    if (command.name === 'invalid_radius') {
+      return reply(lineClient, replyToken, textMessage('請輸入正確半徑，例如「探索 1500」或「隨機 3000」。'))
+    }
+
+    if (command.name === 'unknown') {
+      return reply(lineClient, replyToken, helpMessage(`無法識別指令：「${command.input}」`))
+    }
+
+    return reply(lineClient, replyToken, helpMessage())
   }
-
-  if (event.message?.type === 'text') {
-    const text = (event.message.text || '').trim();
-
-    // 探索 半徑
-    const m = text.match(/^探索\s*(\d+)/);
-    if (m) {
-      const radius = parseInt(m[1], 10) || 1500;
-      return exploreRestaurant(client, replyToken, userId, radius);
-    }
-
-    // 隨機 [半徑]
-    const r = text.match(/^隨機(?:\s*(\d+))?/);
-    if (r) {
-      const radius = r[1] ? parseInt(r[1], 10) : 1500;
-      return randomRestaurant(client, replyToken, userId, radius);
-    }
-
-    // 我的餐廳（顯示收藏清單）
-    if (text === '我的餐廳') {
-      const docs = await getMyRestaurants(userId, 10);
-      if (!docs.length) {
-        return client.replyMessage(replyToken, { type: 'text', text: '清單目前是空的，去「探索」或「隨機」加一些吧！' });
-      }
-      const msg = toCarouselMessage(`我的餐廳（${docs.length}）`, docs);
-      return client.replyMessage(replyToken, msg);
-    }
-
-    // 手動關鍵字 "add <place_id>"（可選）
-    if (/^add\s+/i.test(text)) {
-      return client.replyMessage(replyToken, { type: 'text', text: '要加入清單請點每張卡片上的「加入清單」按鈕喔！' });
-    }
-
-    // 幫助
-    return client.replyMessage(replyToken, {
-      type: 'text',
-      text: '指令：\n1) 傳位置\n2) 探索 1500 / 3000 / 5000\n3) 隨機 [1500]\n4) 我的餐廳'
-    });
-  }
-
-  return Promise.resolve();
 }
